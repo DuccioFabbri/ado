@@ -220,17 +220,20 @@ class CodexClient:
                     timeout_seconds=timeout_seconds,
                     interrupt_grace_seconds=interrupt_grace_seconds,
                 )
-
-                status = str(result.status)
+                                
+                status = str(
+                    getattr(result.status, "value", result.status)
+                ).rsplit(".", 1)[-1].lower()
 
                 execution = CodexExecution(
                     thread_id=thread_id,
-                    status = str(result.status).rsplit(".", 1)[-1].lower(),
+                    status=status,
                     response=result.final_response,
                     duration_ms=result.duration_ms,
                     items=result.items,
                     usage=result.usage,
-                )                             
+                )
+                             
 
         except Exception as exc:
             print(
@@ -252,6 +255,7 @@ class CodexClient:
                 outcome = "failure"
 
             record = {
+                "component": "CodexClient",
                 "operation": "codex_execution",
                 "workspace": str(workspace),
                 "thread_id": thread_id,
@@ -274,6 +278,7 @@ class CodexClient:
 
         # Success logging is deliberately outside the exception handler.
         self._write_log({
+            "component": "CodexClient",
             "operation": "codex_execution",
             "workspace": str(workspace),
             "thread_id": thread_id,

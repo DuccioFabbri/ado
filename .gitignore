@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Environment e API keys
+.env
+.env.*
+
+# Eccezione: mantenere il template
+!.env.example
+
+# Log e file temporanei
+logs/
+*.log
+*.tmp
+
+# IDE
+.vscode/
+.idea/
