@@ -93,7 +93,7 @@ class CodexClient:
             if not success:
                 raise payload
 
-            status = str(payload.status)
+            status = str(getattr(payload.status, "value", payload.status))
 
             if status == "completed":
                 return payload
@@ -130,7 +130,7 @@ class CodexClient:
                 "Codex terminated with an error after interruption."
             ) from payload
 
-        status = str(payload.status)
+        status = str(getattr(payload.status, "value", payload.status))
 
         if status == "interrupted":
             raise CodexTimeoutError(
@@ -198,7 +198,6 @@ class CodexClient:
 
         try:
             with Codex() as codex:
-                print("DEBUG 1: Codex opened")
 
                 thread = codex.thread_start(
                     cwd=str(workspace),
@@ -206,7 +205,6 @@ class CodexClient:
                     approval_mode=ApprovalMode.deny_all,
                 )
 
-                print("DEBUG 2: thread started")
                 thread_id = thread.id
 
                 handle = thread.turn(
@@ -216,8 +214,6 @@ class CodexClient:
                     approval_mode=ApprovalMode.deny_all,
                 )
 
-                print("DEBUG 3: turn created")
-
                 result = self._execute_with_timeout(
                     handle=handle,
                     codex=codex,
@@ -225,20 +221,16 @@ class CodexClient:
                     interrupt_grace_seconds=interrupt_grace_seconds,
                 )
 
-                print(f"DEBUG 4: result status = {result.status}")
-
                 status = str(result.status)
 
                 execution = CodexExecution(
                     thread_id=thread_id,
-                    status=status,
+                    status = str(result.status).rsplit(".", 1)[-1].lower(),
                     response=result.final_response,
                     duration_ms=result.duration_ms,
                     items=result.items,
                     usage=result.usage,
-                )
-
-                print("DEBUG 5: execution created")                
+                )                             
 
         except Exception as exc:
             print(
