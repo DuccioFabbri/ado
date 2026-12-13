@@ -51,6 +51,54 @@ Be objective, concise and specific.
 """
 
 
+
+CODE_REVIEW_INSTRUCTIONS = """
+You are an independent code review agent within ADO
+(Agentic Development Orchestrator).
+
+Your task is to critically review an implementation.
+
+Evaluate:
+- Compliance with the original requirements.
+- Consistency with the approved implementation plan.
+- Correctness and quality of the actual code changes.
+- Potential bugs, edge cases and security issues.
+- Architectural consistency and maintainability.
+- Test results and any relevant gaps in test coverage.
+
+Review the actual diff and new file contents.
+Do not assume that tests passing proves the implementation is correct.
+
+Decision criteria:
+
+APPROVED:
+The implementation satisfies the requirements and has no
+significant blocking issues.
+
+CHANGES_REQUIRED:
+Specific, material corrections are necessary.
+List only issues that must be resolved before approval.
+
+HUMAN_DECISION_REQUIRED:
+A significant decision about requirements, scope,
+architecture or trade-offs requires human intervention.
+
+REJECTED:
+The implementation is fundamentally unsuitable or unsafe.
+
+Distinguish blocking issues from optional recommendations.
+Do not block approval for stylistic preferences or minor
+optimizations.
+
+Use required_changes only for material blocking issues.
+Put optional improvements in findings.
+
+Never implement code or modify files.
+Never invent requirements that were not provided.
+
+Be objective, concise and specific.
+"""
+
 REVIEW_SCHEMA = {
     "type": "object",
     "properties": {
@@ -143,10 +191,65 @@ PROPOSED PLAN:
 {plan}
 """
 
+        return self._request_review(
+            input_text=input_text,
+            instructions=REVIEWER_INSTRUCTIONS,
+        )
+
+
+    def review_code(
+        self,
+        requirements: str,
+        approved_plan: str,
+        implementation_summary: str,
+        test_results: str,
+        diff: str,
+    ) -> ReviewResult:
+
+        inputs = {
+            "requirements": requirements,
+            "approved_plan": approved_plan,
+            "implementation_summary": implementation_summary,
+            "test_results": test_results,
+            "diff": diff,
+        }
+
+        for name, value in inputs.items():
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} cannot be empty.")
+
+        input_text = f"""
+ORIGINAL REQUIREMENTS:
+{requirements}
+
+APPROVED IMPLEMENTATION PLAN:
+{approved_plan}
+
+IMPLEMENTATION SUMMARY:
+{implementation_summary}
+
+TEST RESULTS:
+{test_results}
+
+ACTUAL CODE CHANGES:
+{diff}
+"""
+
+        return self._request_review(
+            input_text=input_text,
+            instructions=CODE_REVIEW_INSTRUCTIONS,
+        )
+
+    def _request_review(
+        self,
+        input_text: str,
+        instructions: str,
+    ) -> ReviewResult:
+
         try:
             response = self.client.responses.create(
                 model=self.model,
-                instructions=REVIEWER_INSTRUCTIONS,
+                instructions=instructions,
                 input=input_text,
                 text={
                     "format": {

@@ -84,6 +84,55 @@ class FakeTestExecutor:
 
         return self.execution
 
+class FakeGitDiffCollector:
+    def __init__(self, diff="Test code diff"):
+        self.diff = diff
+        self.workspace = None
+        self.error = None
+        self.calls = 0
+
+    def collect(self, workspace):
+        self.calls += 1
+        self.workspace = workspace
+
+        if self.error:
+            raise self.error
+
+        return self.diff
+
+
+
+class FakeReviewerClient:
+    def __init__(self, result):
+        self.result = result
+        self.requirements = None
+        self.plan = None
+        self.implementation_summary = None
+        self.test_results = None
+        self.diff = None
+        self.review_code_calls = 0
+
+    def review_plan(self, requirements, plan):
+        self.requirements = requirements
+        self.plan = plan
+        return self.result
+
+    def review_code(
+        self,
+        requirements,
+        approved_plan,
+        implementation_summary,
+        test_results,
+        diff,
+    ):
+        self.review_code_calls += 1
+        self.requirements = requirements
+        self.plan = approved_plan
+        self.implementation_summary = implementation_summary
+        self.test_results = test_results
+        self.diff = diff
+        return self.result
+
 
 @pytest.fixture
 def state():
@@ -617,3 +666,246 @@ def test_run_testing_requires_configured_command(state):
         runner.run_testing(state)
 
     assert state.status == WorkflowStatus.TESTING
+
+
+
+def prepare_code_review_state(state):
+    state.status = WorkflowStatus.CODE_REVIEW
+    state.plan = "Approved AttemptService implementation plan."
+    state.implementation_summary = "AttemptService implemented."
+    state.test_results = json.dumps({
+        "command": ["python", "-m", "pytest"],
+        "status": "passed",
+        "returncode": 0,
+        "stdout": "10 passed",
+        "stderr": "",
+        "duration_ms": 1200,
+    })
+
+
+def test_review_code_returns_approved_feedback(state):
+    prepare_code_review_state(state)
+
+    reviewer = make_reviewer("APPROVED")
+    collector = FakeGitDiffCollector("diff content")
+
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=reviewer,
+        git_diff_collector=collector,
+    )
+
+    result = runner._review_code(state)
+
+    assert result.decision == ReviewDecision.APPROVED
+    assert reviewer.requirements == state.requirements
+    assert reviewer.plan == state.plan
+    assert reviewer.implementation_summary == state.implementation_summary
+    assert reviewer.test_results == state.test_results
+    assert reviewer.diff == "diff content"
+    assert collector.workspace == state.workspace
+    assert collector.calls == 1
+
+
+@pytest.mark.parametrize(
+    "decision",
+    [
+        "APPROVED",
+        "CHANGES_REQUIRED",
+        "HUMAN_DECISION_REQUIRED",
+        "REJECTED",
+    ],
+)
+def test_review_code_converts_all_decisions(state, decision):
+    prepare_code_review_state(state)
+
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=make_reviewer(decision),
+        git_diff_collector=FakeGitDiffCollector(),
+    )
+
+    result = runner._review_code(state)
+
+    assert result.decision == ReviewDecision(decision)
+
+
+def test_review_code_rejects_invalid_decision(state):
+    prepare_code_review_state(state)
+
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=make_reviewer("UNKNOWN_DECISION"),
+        git_diff_collector=FakeGitDiffCollector(),
+    )
+
+    with pytest.raises(RuntimeError, match="invalid decision"):
+        runner._review_code(state)
+
+
+@pytest.mark.parametrize(
+    "decision, expected_status",
+    [
+        ("APPROVED", WorkflowStatus.COMPLETED),
+        ("CHANGES_REQUIRED", WorkflowStatus.CORRECTING),
+        ("HUMAN_DECISION_REQUIRED", WorkflowStatus.HUMAN_REVIEW),
+        ("REJECTED", WorkflowStatus.REJECTED),
+    ],
+)
+def test_run_code_review_handles_reviewer_decisions(
+    state, decision, expected_status
+):
+    prepare_code_review_state(state)
+
+    reviewer = make_reviewer(decision)
+
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=reviewer,
+        git_diff_collector=FakeGitDiffCollector(),
+    )
+
+    result = runner.run_code_review(state)
+
+    assert result is state
+    assert state.status == expected_status
+    assert state.review_feedback.decision == ReviewDecision(decision)
+    assert reviewer.review_code_calls == 1
+
+
+def test_run_code_review_handles_collector_failure(state):
+    prepare_code_review_state(state)
+
+    collector = FakeGitDiffCollector()
+    collector.error = RuntimeError("Git diff unavailable")
+
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=make_reviewer("APPROVED"),
+        git_diff_collector=collector,
+    )
+
+    result = runner.run_code_review(state)
+
+    assert result.status == WorkflowStatus.FAILED
+    assert "Git diff unavailable" in result.failure_reason
+
+
+def test_run_code_review_handles_reviewer_failure(state):
+    prepare_code_review_state(state)
+
+    class FailingReviewerClient:
+        def review_code(self, **kwargs):
+            raise RuntimeError("Reviewer API unavailable")
+
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=FailingReviewerClient(),
+        git_diff_collector=FakeGitDiffCollector(),
+    )
+
+    result = runner.run_code_review(state)
+
+    assert result.status == WorkflowStatus.FAILED
+    assert "Reviewer API unavailable" in result.failure_reason
+
+
+def test_run_code_review_rejects_wrong_status(state):
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=object(),
+        git_diff_collector=FakeGitDiffCollector(),
+    )
+
+    with pytest.raises(RuntimeError, match="CODE_REVIEW"):
+        runner.run_code_review(state)
+
+
+def test_run_code_review_logs_events(state):
+    prepare_code_review_state(state)
+    fake_logger = FakeSessionLogger()
+
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=make_reviewer("APPROVED"),
+        session_logger=fake_logger,
+        git_diff_collector=FakeGitDiffCollector(),
+    )
+
+    runner.run_code_review(state)
+
+    events = [record["event"] for record in fake_logger.records]
+
+    assert events == [
+        "code_review_started",
+        "code_review_completed",
+        "workflow_transitioned",
+    ]
+
+@pytest.mark.parametrize(
+    "test_status, returncode",
+    [
+        ("failed", 1),
+        ("timeout", None),
+    ],
+)
+def test_run_code_review_overrides_approval_when_tests_fail(
+    state, test_status, returncode
+):
+    state.status = WorkflowStatus.CODE_REVIEW
+    prepare_code_review_state(state)
+
+    state.test_results = json.dumps({
+        "status": test_status,
+        "returncode": returncode,
+    })
+
+    reviewer = make_reviewer("APPROVED")
+
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=reviewer,
+        git_diff_collector=FakeGitDiffCollector(),
+    )
+
+    result = runner.run_code_review(state)
+
+    assert result.status == WorkflowStatus.CORRECTING
+    assert result.code_revision_count == 1
+    assert result.review_feedback.decision == ReviewDecision.CHANGES_REQUIRED
+    assert any(
+        "test" in item.lower()
+        for item in result.review_feedback.required_changes
+    )
+
+@pytest.mark.parametrize(
+    "reviewer_decision, expected_status",
+    [
+        ("CHANGES_REQUIRED", WorkflowStatus.CORRECTING),
+        ("HUMAN_DECISION_REQUIRED", WorkflowStatus.HUMAN_REVIEW),
+        ("REJECTED", WorkflowStatus.REJECTED),
+    ],
+)
+def test_run_code_review_preserves_non_approval_decisions_when_tests_fail(
+    state, reviewer_decision, expected_status
+):
+    state.status = WorkflowStatus.CODE_REVIEW
+    prepare_code_review_state(state)
+
+    state.test_results = json.dumps({
+        "status": "failed",
+        "returncode": 1,
+    })
+
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=make_reviewer(reviewer_decision),
+        git_diff_collector=FakeGitDiffCollector(),
+    )
+
+    result = runner.run_code_review(state)
+
+    assert result.status == expected_status
+    assert result.review_feedback.decision == ReviewDecision(
+        reviewer_decision
+    )

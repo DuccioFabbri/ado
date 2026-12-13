@@ -1,6 +1,4 @@
 
-from typing import Sequence
-
 from ado.infrastructure.codex_client import CodexClient
 from ado.infrastructure.reviewer_client import ReviewerClient
 from ado.infrastructure.session_logger import SessionLogger
@@ -15,6 +13,7 @@ import json
 from collections.abc import Sequence
 
 from ado.infrastructure.test_executor import TestExecutor
+from ado.infrastructure.git_diff_collector import GitDiffCollector
 
 import logging
 
@@ -31,6 +30,7 @@ class WorkflowRunner:
         test_executor: TestExecutor | None = None,
         test_command: Sequence[str] | None = None,
         test_timeout_seconds: int = 300,
+        git_diff_collector: GitDiffCollector | None = None,
     ):
         self.codex_client = codex_client
         self.reviewer_client = reviewer_client
@@ -43,7 +43,11 @@ class WorkflowRunner:
         )
         self.test_command = tuple(test_command) if test_command else None
         self.test_timeout_seconds = test_timeout_seconds
-
+        self.git_diff_collector = (
+            git_diff_collector
+            if git_diff_collector is not None
+            else GitDiffCollector()
+        )
 
     def _build_planning_prompt(self, state: WorkflowState) -> str:
         return f"""
@@ -182,6 +186,42 @@ class WorkflowRunner:
                 event,
                 state.workflow_id,
             )
+
+
+    
+    def _review_code(self, state: WorkflowState) -> ReviewFeedback:
+        if not state.plan or not state.plan.strip():
+            raise RuntimeError("Cannot review code without an approved plan.")
+
+        if not state.implementation_summary:
+            raise RuntimeError("Cannot review code without an implementation summary.")
+
+        if not state.test_results:
+            raise RuntimeError("Cannot review code without test results.")
+
+        diff = self.git_diff_collector.collect(state.workspace)
+
+        result = self.reviewer_client.review_code(
+            requirements=state.requirements,
+            approved_plan=state.plan,
+            implementation_summary=state.implementation_summary,
+            test_results=state.test_results,
+            diff=diff,
+        )
+
+        try:
+            decision = ReviewDecision(result.decision)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Reviewer returned an invalid decision: {result.decision}"
+            ) from exc
+
+        return ReviewFeedback(
+            decision=decision,
+            summary=result.summary,
+            findings=result.findings,
+            required_changes=result.required_changes,
+        )
 
 
     def run_planning(self, state: WorkflowState) -> WorkflowState:
@@ -422,3 +462,102 @@ class WorkflowRunner:
             )
 
             return state
+
+    
+
+
+    def run_code_review(self, state: WorkflowState) -> WorkflowState:
+        """Review the implementation and apply the review decision."""
+
+        if state.status != WorkflowStatus.CODE_REVIEW:
+            raise RuntimeError(
+                "Code review can only start from CODE_REVIEW status. "
+                f"Current status: {state.status.value}"
+            )
+
+        self._log("code_review_started", state)
+
+        try:
+            # Validate the test result before accepting any review decision.
+            test_result = json.loads(state.test_results)
+
+            if not isinstance(test_result, dict):
+                raise RuntimeError("Invalid test results format.")
+
+            tests_passed = (
+                test_result.get("status") == "passed"
+                and test_result.get("returncode") == 0
+            )
+
+            reviewer_feedback = self._review_code(state)
+
+        except Exception as exc:
+            self.workflow_engine.transition(
+                state,
+                WorkflowStatus.FAILED,
+                failure_reason=f"Code review failed: {exc}",
+            )
+
+            self._log(
+                "code_review_failed",
+                state,
+                error=str(exc),
+            )
+
+            return state
+
+        feedback = reviewer_feedback
+
+        # A reviewer cannot approve an implementation with failed tests.
+        if (
+            not tests_passed
+            and reviewer_feedback.decision == ReviewDecision.APPROVED
+        ):
+            test_status = test_result.get("status", "unknown")
+
+            feedback = ReviewFeedback(
+                decision=ReviewDecision.CHANGES_REQUIRED,
+                summary=(
+                    f"{reviewer_feedback.summary} "
+                    "ADO overrode the approval because automated tests "
+                    "did not pass."
+                ),
+                findings=[
+                    *reviewer_feedback.findings,
+                    (
+                        "Automated tests did not pass: "
+                        f"status={test_status}, "
+                        f"returncode={test_result.get('returncode')}."
+                    ),
+                ],
+                required_changes=[
+                    *reviewer_feedback.required_changes,
+                    "Resolve the test failures or timeout and rerun the tests.",
+                ],
+            )
+
+        previous_status = state.status
+
+        self.workflow_engine.handle_review(state, feedback)
+
+        self._log(
+            "code_review_completed",
+            state,
+            reviewer_decision=reviewer_feedback.decision.value,
+            decision=feedback.decision.value,
+            tests_passed=tests_passed,
+            test_status=test_result.get("status"),
+            summary=feedback.summary,
+            findings=feedback.findings,
+            required_changes=feedback.required_changes,
+        )
+
+        self._log(
+            "workflow_transitioned",
+            state,
+            from_status=previous_status.value,
+            to_status=state.status.value,
+        )
+
+        return state
+
