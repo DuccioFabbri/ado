@@ -1,4 +1,6 @@
 
+from typing import Sequence
+
 from ado.infrastructure.codex_client import CodexClient
 from ado.infrastructure.reviewer_client import ReviewerClient
 from ado.infrastructure.session_logger import SessionLogger
@@ -9,6 +11,11 @@ from ado.workflow.models import (
     WorkflowState,
     WorkflowStatus,
 )
+import json
+from collections.abc import Sequence
+
+from ado.infrastructure.test_executor import TestExecutor
+
 import logging
 
 logger = logging.getLogger(__name__)
@@ -21,6 +28,9 @@ class WorkflowRunner:
         reviewer_client: ReviewerClient,
         workflow_engine: WorkflowEngine | None = None,
         session_logger: SessionLogger | None = None,
+        test_executor: TestExecutor | None = None,
+        test_command: Sequence[str] | None = None,
+        test_timeout_seconds: int = 300,
     ):
         self.codex_client = codex_client
         self.reviewer_client = reviewer_client
@@ -28,6 +38,11 @@ class WorkflowRunner:
             workflow_engine if workflow_engine is not None else WorkflowEngine()
         )
         self.session_logger = session_logger
+        self.test_executor = (
+            test_executor if test_executor is not None else TestExecutor()
+        )
+        self.test_command = tuple(test_command) if test_command else None
+        self.test_timeout_seconds = test_timeout_seconds
 
 
     def _build_planning_prompt(self, state: WorkflowState) -> str:
@@ -313,6 +328,94 @@ class WorkflowRunner:
 
             self._log(
                 "implementation_failed",
+                state,
+                from_status=previous_status.value,
+                error=str(exc),
+            )
+
+            return state
+
+    def run_testing(self, state: WorkflowState) -> WorkflowState:
+        """Execute the configured test command."""
+
+        if state.status != WorkflowStatus.TESTING:
+            raise RuntimeError(
+                "Testing can only start from TESTING status. "
+                f"Current status: {state.status.value}"
+            )
+
+        if self.test_command is None:
+            raise RuntimeError(
+                "No test command configured for this workflow."
+            )
+
+        self._log(
+            "testing_started",
+            state,
+            command=list(self.test_command),
+            timeout_seconds=self.test_timeout_seconds,
+        )
+
+        try:
+            execution = self.test_executor.run(
+                workspace=state.workspace,
+                command=self.test_command,
+                timeout_seconds=self.test_timeout_seconds,
+            )
+
+            # Store the complete execution result for the Reviewer.
+            state.test_results = json.dumps(
+                {
+                    "command": list(execution.command),
+                    "status": execution.status,
+                    "returncode": execution.returncode,
+                    "stdout": execution.stdout,
+                    "stderr": execution.stderr,
+                    "duration_ms": execution.duration_ms,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+
+            self._log(
+                "testing_completed",
+                state,
+                command=list(execution.command),
+                test_status=execution.status,
+                returncode=execution.returncode,
+                duration_ms=execution.duration_ms,
+                stdout_length=len(execution.stdout),
+                stderr_length=len(execution.stderr),
+            )
+
+            # A failed test or timeout is still a reviewable result.
+            previous_status = state.status
+
+            self.workflow_engine.transition(
+                state,
+                WorkflowStatus.CODE_REVIEW,
+            )
+
+            self._log(
+                "workflow_transitioned",
+                state,
+                from_status=previous_status.value,
+                to_status=state.status.value,
+            )
+
+            return state
+
+        except Exception as exc:
+            previous_status = state.status
+
+            self.workflow_engine.transition(
+                state,
+                WorkflowStatus.FAILED,
+                failure_reason=f"Test execution failed: {exc}",
+            )
+
+            self._log(
+                "testing_failed",
                 state,
                 from_status=previous_status.value,
                 error=str(exc),

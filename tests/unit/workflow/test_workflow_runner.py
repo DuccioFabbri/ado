@@ -12,6 +12,10 @@ from ado.workflow.models import ReviewDecision, ReviewFeedback
 from ado.workflow.models import WorkflowStatus
 from ado.workflow.engine import WorkflowTransitionError
 
+import json
+
+from ado.infrastructure.test_executor import TestExecution
+
 class FakeCodexClient:
     def __init__(self, execution):
         self.execution = execution
@@ -40,8 +44,6 @@ class FakeCodexClient:
             duration_ms=1500,
         )
 
-
-
 class FakeReviewerClient:
     def __init__(self, result):
         self.result = result
@@ -64,7 +66,25 @@ class FakeSessionLogger:
 
         self.records.append(record)    
 
-    
+class FakeTestExecutor:
+    def __init__(self, execution=None, error=None):
+        self.execution = execution
+        self.error = error
+        self.calls = []
+
+    def run(self, workspace, command, timeout_seconds):
+        self.calls.append({
+            "workspace": workspace,
+            "command": tuple(command),
+            "timeout_seconds": timeout_seconds,
+        })
+
+        if self.error:
+            raise self.error
+
+        return self.execution
+
+
 @pytest.fixture
 def state():
     return WorkflowState(
@@ -91,6 +111,17 @@ def runner():
     return WorkflowRunner(
         codex_client=FakeCodexClient(execution),
         reviewer_client=FakeReviewerClient(review_result),
+    )
+
+@pytest.fixture
+def successful_test_execution():
+    return TestExecution(
+        command=("python", "-m", "pytest"),
+        status="passed",
+        returncode=0,
+        stdout="10 passed in 1.2s",
+        stderr="",
+        duration_ms=1200,
     )
 
 def test_generate_plan_returns_codex_response(state):
@@ -488,3 +519,101 @@ def test_run_implementation_fails_on_empty_response(runner, state):
 
     assert result.status == WorkflowStatus.FAILED
     assert "empty response" in result.failure_reason
+
+@pytest.mark.parametrize(
+    "test_status, returncode",
+    [
+        ("passed", 0),
+        ("failed", 1),
+        ("timeout", None),
+    ],
+)
+def test_run_testing_completes_for_all_test_outcomes(
+    state, test_status, returncode
+):
+    state.status = WorkflowStatus.TESTING
+
+    execution = TestExecution(
+        command=("python", "-m", "pytest"),
+        status=test_status,
+        returncode=returncode,
+        stdout="Test output",
+        stderr="Test errors" if test_status != "passed" else "",
+        duration_ms=1200,
+    )
+
+    fake_executor = FakeTestExecutor(execution=execution)
+
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=object(),
+        test_executor=fake_executor,
+        test_command=["python", "-m", "pytest"],
+    )
+
+    result = runner.run_testing(state)
+
+    assert result is state
+    assert state.status == WorkflowStatus.CODE_REVIEW
+
+    stored_results = json.loads(state.test_results)
+
+    assert stored_results["status"] == test_status
+    assert stored_results["returncode"] == returncode
+    assert stored_results["stdout"] == "Test output"
+
+    assert len(fake_executor.calls) == 1
+    assert fake_executor.calls[0]["command"] == (
+        "python", "-m", "pytest"
+    )
+
+
+def test_run_testing_fails_when_process_cannot_start(state):
+    state.status = WorkflowStatus.TESTING
+
+    fake_executor = FakeTestExecutor(
+        error=FileNotFoundError("pytest executable not found")
+    )
+
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=object(),
+        test_executor=fake_executor,
+        test_command=["python", "-m", "pytest"],
+    )
+
+    result = runner.run_testing(state)
+
+    assert result.status == WorkflowStatus.FAILED
+    assert "pytest executable not found" in result.failure_reason
+
+
+def test_run_testing_rejects_wrong_status(state):
+    fake_executor = FakeTestExecutor()
+
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=object(),
+        test_executor=fake_executor,
+        test_command=["python", "-m", "pytest"],
+    )
+
+    with pytest.raises(RuntimeError, match="TESTING"):
+        runner.run_testing(state)
+
+    assert fake_executor.calls == []
+
+
+def test_run_testing_requires_configured_command(state):
+    state.status = WorkflowStatus.TESTING
+
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=object(),
+        test_executor=FakeTestExecutor(),
+    )
+
+    with pytest.raises(RuntimeError, match="No test command configured"):
+        runner.run_testing(state)
+
+    assert state.status == WorkflowStatus.TESTING
