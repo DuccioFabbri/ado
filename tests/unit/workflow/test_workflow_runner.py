@@ -18,10 +18,28 @@ class FakeCodexClient:
         self.workspace = None
         self.prompt = None
 
+        self.implementation_calls = 0
+        self.implementation_error = None
+        self.implementation_status = "completed"
+        self.implementation_response = "Implementation completed."
+
     def run_read_only(self, workspace, prompt):
         self.workspace = workspace
         self.prompt = prompt
         return self.execution
+
+    def run_implementation(self, workspace, prompt):
+        self.implementation_calls += 1
+
+        if self.implementation_error:
+            raise self.implementation_error
+
+        return SimpleNamespace(
+            status=self.implementation_status,
+            response=self.implementation_response,
+            duration_ms=1500,
+        )
+
 
 
 class FakeReviewerClient:
@@ -55,6 +73,25 @@ def state():
         workspace=Path("./workspace"),
     )
 
+@pytest.fixture
+def runner():
+    execution = SimpleNamespace(
+        status="completed",
+        response="Implementation completed.",
+        duration_ms=1500,
+    )
+
+    review_result = SimpleNamespace(
+        decision="APPROVED",
+        summary="Plan approved.",
+        findings=[],
+        required_changes=[],
+    )
+
+    return WorkflowRunner(
+        codex_client=FakeCodexClient(execution),
+        reviewer_client=FakeReviewerClient(review_result),
+    )
 
 def test_generate_plan_returns_codex_response(state):
     expected_plan = "Implementation plan: create AttemptService."
@@ -352,3 +389,102 @@ def test_run_planning_continues_when_logging_fails(state):
 
     assert result.status == WorkflowStatus.IMPLEMENTING
     assert result.plan is not None
+
+
+
+def test_build_implementation_prompt_includes_requirements_and_plan(state):
+    approved_plan = """
+    1. Create AttemptService.
+    2. Add attempt persistence.
+    3. Add unit tests.
+    """
+
+    state.plan = approved_plan
+
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=object(),
+    )
+
+    prompt = runner._build_implementation_prompt(state)
+
+    assert state.requirements in prompt
+    assert approved_plan in prompt
+    assert "approved implementation plan" in prompt.lower()
+    assert "Do not commit changes" in prompt
+
+
+def test_build_implementation_prompt_rejects_missing_plan(state):
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=object(),
+    )
+
+    with pytest.raises(RuntimeError, match="without an approved plan"):
+        runner._build_implementation_prompt(state)
+
+
+def test_build_implementation_prompt_rejects_empty_plan(state):
+    state.plan = "   "
+
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=object(),
+    )
+
+    with pytest.raises(RuntimeError, match="without an approved plan"):
+        runner._build_implementation_prompt(state)
+
+
+def test_run_implementation_success(runner, state):
+    state.status = WorkflowStatus.IMPLEMENTING
+    state.plan = "Implement the AttemptService."
+
+    result = runner.run_implementation(state)
+
+    assert result is state
+    assert state.status == WorkflowStatus.TESTING
+    assert state.implementation_summary == "Implementation completed."
+    assert runner.codex_client.implementation_calls == 1
+
+
+def test_run_implementation_rejects_wrong_status(runner, state):
+    state.status = WorkflowStatus.PLANNING
+
+    with pytest.raises(RuntimeError, match="IMPLEMENTING"):
+        runner.run_implementation(state)
+
+
+def test_run_implementation_fails_when_codex_fails(runner, state):
+    state.status = WorkflowStatus.IMPLEMENTING
+    state.plan = "Implement the AttemptService."
+    runner.codex_client.implementation_error = RuntimeError(
+        "Codex execution failed"
+    )
+
+    result = runner.run_implementation(state)
+
+    assert result.status == WorkflowStatus.FAILED
+    assert result.failure_reason == "Codex execution failed"
+
+
+def test_run_implementation_fails_on_incomplete_execution(runner, state):
+    state.status = WorkflowStatus.IMPLEMENTING
+    state.plan = "Implement the AttemptService."
+    runner.codex_client.implementation_status = "failed"
+
+    result = runner.run_implementation(state)
+
+    assert result.status == WorkflowStatus.FAILED
+    assert "did not complete successfully" in result.failure_reason
+
+
+def test_run_implementation_fails_on_empty_response(runner, state):
+    state.status = WorkflowStatus.IMPLEMENTING
+    state.plan = "Implement the AttemptService."
+    runner.codex_client.implementation_response = ""
+
+    result = runner.run_implementation(state)
+
+    assert result.status == WorkflowStatus.FAILED
+    assert "empty response" in result.failure_reason

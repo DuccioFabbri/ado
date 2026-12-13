@@ -170,12 +170,47 @@ class CodexClient:
                 "Failed to close the Codex process cleanly."
             ) from close_error
 
+
     def run_read_only(
         self,
         workspace: Path,
         prompt: str,
         timeout_seconds: float = 300,
         interrupt_grace_seconds: float = 10,
+    ) -> CodexExecution:
+        return self._run(
+            workspace=workspace,
+            prompt=prompt,
+            sandbox=Sandbox.read_only,
+            execution_mode="read_only",
+            timeout_seconds=timeout_seconds,
+            interrupt_grace_seconds=interrupt_grace_seconds,
+        )
+
+    def run_implementation(
+        self,
+        workspace: Path,
+        prompt: str,
+        timeout_seconds: float = 600,
+        interrupt_grace_seconds: float = 10,
+    ) -> CodexExecution:
+        return self._run(
+            workspace=workspace,
+            prompt=prompt,
+            sandbox=Sandbox.workspace_write,
+            execution_mode="implementation",
+            timeout_seconds=timeout_seconds,
+            interrupt_grace_seconds=interrupt_grace_seconds,
+        )
+
+    def _run(
+        self,
+        workspace: Path,
+        prompt: str,
+        sandbox: Sandbox,
+        execution_mode: str,
+        timeout_seconds: float,
+        interrupt_grace_seconds: float,
     ) -> CodexExecution:
 
         workspace = workspace.resolve()
@@ -201,7 +236,7 @@ class CodexClient:
 
                 thread = codex.thread_start(
                     cwd=str(workspace),
-                    sandbox=Sandbox.read_only,
+                    sandbox=sandbox,
                     approval_mode=ApprovalMode.deny_all,
                 )
 
@@ -210,7 +245,7 @@ class CodexClient:
                 handle = thread.turn(
                     prompt,
                     cwd=str(workspace),
-                    sandbox=Sandbox.read_only,
+                    sandbox=sandbox,
                     approval_mode=ApprovalMode.deny_all,
                 )
 
@@ -220,7 +255,7 @@ class CodexClient:
                     timeout_seconds=timeout_seconds,
                     interrupt_grace_seconds=interrupt_grace_seconds,
                 )
-                                
+
                 status = str(
                     getattr(result.status, "value", result.status)
                 ).rsplit(".", 1)[-1].lower()
@@ -233,13 +268,8 @@ class CodexClient:
                     items=result.items,
                     usage=result.usage,
                 )
-                             
 
         except Exception as exc:
-            print(
-                f"DEBUG: exception={type(exc).__name__}, "
-                f"message={exc}"
-            )
 
             duration_ms = int(
                 (perf_counter() - started) * 1000
@@ -257,6 +287,7 @@ class CodexClient:
             record = {
                 "component": "CodexClient",
                 "operation": "codex_execution",
+                "execution_mode": execution_mode,
                 "workspace": str(workspace),
                 "thread_id": thread_id,
                 "status": status,
@@ -280,6 +311,7 @@ class CodexClient:
         self._write_log({
             "component": "CodexClient",
             "operation": "codex_execution",
+            "execution_mode": execution_mode,
             "workspace": str(workspace),
             "thread_id": thread_id,
             "status": status,

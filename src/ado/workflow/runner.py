@@ -60,6 +60,49 @@ class WorkflowRunner:
     """
 
 
+    def _build_implementation_prompt(self, state: WorkflowState) -> str:
+        if not state.plan or not state.plan.strip():
+            raise RuntimeError(
+                "Cannot build implementation prompt without an approved plan."
+            )
+
+        return f"""
+    You are the software development implementation agent.
+
+    Your task is to implement the approved plan in the current repository.
+
+    Original requirements:
+    {state.requirements}
+
+    Approved implementation plan:
+    {state.plan}
+
+    Instructions:
+    1. Inspect the relevant repository files before making changes.
+    2. Follow the approved implementation plan.
+    3. Reuse existing components and conventions where appropriate.
+    4. Implement the changes in the planned execution order.
+    5. Add or update tests as specified in the plan.
+    6. Run relevant tests and report their results.
+    7. Report any deviations from the approved plan and explain why.
+    8. Identify unresolved issues or limitations.
+
+    Constraints:
+    - Implement only the approved requirements and plan.
+    - Do not introduce unrelated features or refactoring.
+    - Do not install additional packages unless explicitly required
+      by the approved plan.
+    - Do not commit changes or modify Git history.
+    - Do not conceal failed tests or implementation problems.
+
+    At the end, provide a structured implementation report containing:
+    - Files created or modified.
+    - Summary of implemented changes.
+    - Tests executed and their results.
+    - Deviations from the approved plan.
+    - Remaining issues or risks.
+    """
+
     def _generate_plan(self, state: WorkflowState) -> str:
         prompt = self._build_planning_prompt(state)
 
@@ -206,3 +249,73 @@ class WorkflowRunner:
         
         return state
 
+
+    def run_implementation(self, state: WorkflowState) -> WorkflowState:
+        if state.status != WorkflowStatus.IMPLEMENTING:
+            raise RuntimeError(
+                "Implementation can only start from IMPLEMENTING status. "
+                f"Current status: {state.status.value}"
+            )
+
+        self._log("implementation_started", state)
+
+        try:
+            prompt = self._build_implementation_prompt(state)
+
+            execution = self.codex_client.run_implementation(
+                workspace=state.workspace,
+                prompt=prompt,
+            )
+
+            if execution.status != "completed":
+                raise RuntimeError(
+                    "Codex implementation did not complete successfully. "
+                    f"Status: {execution.status}"
+                )
+
+            if not execution.response or not execution.response.strip():
+                raise RuntimeError(
+                    "Codex implementation returned an empty response."
+                )
+
+            state.implementation_summary = execution.response.strip()
+
+            self._log(
+                "implementation_completed",
+                state,
+                duration_ms=execution.duration_ms,
+            )
+
+            previous_status = state.status
+
+            self.workflow_engine.transition(
+                state,
+                WorkflowStatus.TESTING,
+            )
+
+            self._log(
+                "workflow_transitioned",
+                state,
+                from_status=previous_status.value,
+                to_status=state.status.value,
+            )
+
+            return state
+
+        except Exception as exc:
+            previous_status = state.status
+
+            self.workflow_engine.transition(
+                state,
+                WorkflowStatus.FAILED,
+                failure_reason=str(exc),
+            )
+
+            self._log(
+                "implementation_failed",
+                state,
+                from_status=previous_status.value,
+                error=str(exc),
+            )
+
+            return state
