@@ -218,9 +218,11 @@ repository o come servizio condiviso.
 
 ## 4. Limiti trasversali da ricordare
 
-1.  **Test unitari non equivalgono a validazione end-to-end.** Il
-    risultato `69 passed` attesta la suite corrente, in larga parte con
-    collaboratori fake.
+1.  **La validazione E2E ha un perimetro specifico.** Il run registrato
+    in [e2e-validation.md](e2e-validation.md) ha completato il flusso su
+    Bash Trainer con 206 passed e 1 skipped. Questo risultato non
+    sostituisce la suite ADO, in larga parte basata su collaboratori fake,
+    e non valida i cicli automatici di correzione.
 2.  **Il workflow non è ancora un servizio resiliente.** Non presumere
     recovery automatico dopo crash o riavvio.
 3.  **La sicurezza è proporzionata all'ambiente personale previsto.**
@@ -234,7 +236,23 @@ repository o come servizio condiviso.
     firme, transizioni e comportamenti siano ancora allineati
     all'implementazione effettiva.
 
-## 5. Questioni da non risolvere anticipatamente
+## 5. Validazione end-to-end registrata
+
+Il 14 dicembre 2026 il workflow `bash-trainer-e2e-20261214-213618` sul
+repository Bash Trainer e branch `test/ado-e2e` è terminato COMPLETED.
+Codex ha completato la pianificazione; Plan Review e Code Review sono
+state APPROVED. È stato aggiunto un test, con esito di suite 206 passed,
+1 skipped. È stato modificato soltanto
+`tests/unit/test_evaluator.py` e `git diff --check` non ha segnalato
+errori. Il dettaglio è in [e2e-validation.md](e2e-validation.md).
+
+Questo run non ha verificato cicli automatici di correzione in un E2E
+reale. Restano inoltre i limiti già descritti: JSONL non consente il
+recovery completo del workflow; `HUMAN_REVIEW` non dispone di
+un'interfaccia completa di ripresa; workspace-write non garantisce
+isolamento assoluto; la CLI non espone l'esecuzione del workflow.
+
+## 6. Questioni da non risolvere anticipatamente
 
 Non introdurre solo per completezza teorica:
 
@@ -251,7 +269,7 @@ Non introdurre solo per completezza teorica:
 Ogni proposta deve essere collegata a un problema osservato o a un
 requisito concreto di Bash Trainer.
 
-## 6. Checklist per riprendere il progetto in futuro
+## 7. Checklist per riprendere il progetto in futuro
 
 Prima di intervenire:
 
@@ -268,7 +286,7 @@ Prima di intervenire:
 -   [ ] Conservare le decisioni che si scelgono di mantenere e motivare
     quelle che si cambiano.
 
-## 7. Regola di manutenzione del documento
+## 8. Regola di manutenzione del documento
 
 Quando una scelta viene modificata:
 

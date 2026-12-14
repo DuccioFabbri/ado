@@ -133,8 +133,11 @@ implementata e verificata.
 ## 9. Verifica
 
 I test unitari del Runner verificano coordinamento, approvazioni, cicli
-di revisione, escalation e gestione degli errori. Al checkpoint
-documentato, la suite complessiva conta **69 test superati**.
+di revisione, escalation e gestione degli errori. La validazione E2E
+registrata in [e2e-validation.md](e2e-validation.md) ha riportato 206
+passed e 1 skipped nella suite del repository Bash Trainer; quel conteggio
+non è il risultato della suite ADO. L'esecuzione ha avuto esito
+COMPLETED, ma non ha validato cicli automatici di correzione reali.
 
 ## 10. Confini operativi dell'MVP
 
