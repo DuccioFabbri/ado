@@ -32,8 +32,11 @@ class FakeCodexClient:
         self.prompt = prompt
         return self.execution
 
+    
     def run_implementation(self, workspace, prompt):
         self.implementation_calls += 1
+        self.workspace = workspace
+        self.implementation_prompt = prompt
 
         if self.implementation_error:
             raise self.implementation_error
@@ -43,6 +46,7 @@ class FakeCodexClient:
             response=self.implementation_response,
             duration_ms=1500,
         )
+
 
 class FakeReviewerClient:
     def __init__(self, result):
@@ -401,16 +405,22 @@ def test_run_planning_rejects_invalid_initial_state(state):
         reviewer_client=make_reviewer("APPROVED"),
     )
 
-    # Put the workflow in PLANNING before invoking the runner.
+    # Put the workflow in IMPLEMENTING before invoking the runner.
     runner.workflow_engine.transition(
         state,
         WorkflowStatus.PLANNING,
     )
+    runner.workflow_engine.transition(
+        state,
+        WorkflowStatus.PLAN_REVIEW,
+    )
+    runner.workflow_engine.transition(
+        state,
+        WorkflowStatus.IMPLEMENTING,
+    )
 
-    with pytest.raises(WorkflowTransitionError):
+    with pytest.raises(RuntimeError, match="Planning can only start"):
         runner.run_planning(state)
-
-    assert state.status == WorkflowStatus.PLANNING
 
 
 def test_run_planning_logs_events(state):
@@ -683,6 +693,28 @@ def prepare_code_review_state(state):
     })
 
 
+def prepare_correction_state(state):
+    state.status = WorkflowStatus.CORRECTING
+    state.plan = "Approved AttemptService implementation plan."
+    state.implementation_summary = "Initial implementation."
+    state.test_results = json.dumps({
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "2 failed",
+        "stderr": "",
+    })
+    state.review_feedback = ReviewFeedback(
+        decision=ReviewDecision.CHANGES_REQUIRED,
+        summary="The implementation requires corrections.",
+        findings=[
+            "AttemptService does not handle duplicate attempts."
+        ],
+        required_changes=[
+            "Add duplicate attempt validation.",
+            "Add a unit test for duplicate attempts.",
+        ],
+    )
+
 def test_review_code_returns_approved_feedback(state):
     prepare_code_review_state(state)
 
@@ -909,3 +941,364 @@ def test_run_code_review_preserves_non_approval_decisions_when_tests_fail(
     assert result.review_feedback.decision == ReviewDecision(
         reviewer_decision
     )
+
+
+def test_build_correction_prompt_includes_reviewer_feedback(state):
+    prepare_correction_state(state)
+
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=object(),
+    )
+
+    prompt = runner._build_correction_prompt(state)
+
+    assert state.requirements in prompt
+    assert state.plan in prompt
+    assert state.implementation_summary in prompt
+    assert "duplicate attempts" in prompt
+    assert "Add a unit test" in prompt
+
+
+def test_build_correction_prompt_rejects_missing_plan(state):
+    prepare_correction_state(state)
+    state.plan = None
+
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=object(),
+    )
+
+    with pytest.raises(RuntimeError, match="approved plan"):
+        runner._build_correction_prompt(state)
+
+
+def test_build_correction_prompt_rejects_missing_feedback(state):
+    prepare_correction_state(state)
+    state.review_feedback = None
+
+    runner = WorkflowRunner(
+        codex_client=object(),
+        reviewer_client=object(),
+    )
+
+    with pytest.raises(RuntimeError, match="reviewer feedback"):
+        runner._build_correction_prompt(state)
+
+
+def test_run_correction_success(state):
+    prepare_correction_state(state)
+    fake_codex = make_successful_codex()
+
+    runner = WorkflowRunner(
+        codex_client=fake_codex,
+        reviewer_client=object(),
+    )
+
+    result = runner.run_correction(state)
+
+    assert result is state
+    assert state.status == WorkflowStatus.TESTING
+    assert state.implementation_summary == "Implementation completed."
+    assert fake_codex.implementation_calls == 1
+    assert fake_codex.workspace == state.workspace
+    assert "duplicate attempts" in fake_codex.implementation_prompt
+    assert "Add a unit test" in fake_codex.implementation_prompt
+
+
+def test_run_correction_rejects_wrong_status(state, runner):
+    with pytest.raises(RuntimeError, match="CORRECTING"):
+        runner.run_correction(state)
+
+    assert state.status == WorkflowStatus.INITIALIZED
+    assert runner.codex_client.implementation_calls == 0
+
+
+def test_run_correction_rejects_missing_feedback(state, runner):
+    state.status = WorkflowStatus.CORRECTING
+
+    with pytest.raises(RuntimeError, match="reviewer feedback"):
+        runner.run_correction(state)
+
+    assert state.status == WorkflowStatus.CORRECTING
+    assert runner.codex_client.implementation_calls == 0
+
+
+def test_run_correction_handles_codex_failure(state):
+    prepare_correction_state(state)
+
+    fake_codex = make_successful_codex()
+    fake_codex.implementation_error = RuntimeError(
+        "Codex correction failed"
+    )
+
+    runner = WorkflowRunner(
+        codex_client=fake_codex,
+        reviewer_client=object(),
+    )
+
+    result = runner.run_correction(state)
+
+    assert result.status == WorkflowStatus.FAILED
+    assert "Codex correction failed" in result.failure_reason
+
+
+def test_run_correction_handles_incomplete_execution(state):
+    prepare_correction_state(state)
+
+    fake_codex = make_successful_codex()
+    fake_codex.implementation_status = "failed"
+
+    runner = WorkflowRunner(
+        codex_client=fake_codex,
+        reviewer_client=object(),
+    )
+
+    result = runner.run_correction(state)
+
+    assert result.status == WorkflowStatus.FAILED
+    assert "did not complete successfully" in result.failure_reason
+
+
+def test_run_correction_handles_empty_response(state):
+    prepare_correction_state(state)
+
+    fake_codex = make_successful_codex()
+    fake_codex.implementation_response = ""
+
+    runner = WorkflowRunner(
+        codex_client=fake_codex,
+        reviewer_client=object(),
+    )
+
+    result = runner.run_correction(state)
+
+    assert result.status == WorkflowStatus.FAILED
+    assert "empty response" in result.failure_reason
+
+
+def test_run_correction_logs_events(state):
+    prepare_correction_state(state)
+    fake_logger = FakeSessionLogger()
+
+    runner = WorkflowRunner(
+        codex_client=make_successful_codex(),
+        reviewer_client=object(),
+        session_logger=fake_logger,
+    )
+
+    runner.run_correction(state)
+
+    events = [
+        record["event"]
+        for record in fake_logger.records
+    ]
+
+    assert events == [
+        "correction_started",
+        "correction_completed",
+        "workflow_transitioned",
+    ]
+
+def test_run_planning_starts_from_initialized(runner, state):
+    result = runner.run_planning(state)
+
+    assert result.status in {
+        WorkflowStatus.IMPLEMENTING,
+        WorkflowStatus.PLANNING,
+        WorkflowStatus.HUMAN_REVIEW,
+        WorkflowStatus.REJECTED,
+    }
+
+def test_run_planning_repeats_from_planning(runner, state):
+    state.status = WorkflowStatus.PLANNING
+
+    result = runner.run_planning(state)
+
+    assert result is state
+    assert result.status in {
+        WorkflowStatus.IMPLEMENTING,
+        WorkflowStatus.PLANNING,
+        WorkflowStatus.HUMAN_REVIEW,
+        WorkflowStatus.REJECTED,
+    }
+
+class SequencedReviewerClient:
+    def __init__(self, plan_decisions, code_decisions):
+        self.plan_decisions = list(plan_decisions)
+        self.code_decisions = list(code_decisions)
+
+        self.plan_calls = 0
+        self.code_calls = 0
+
+    def _build_result(self, decision):
+        changes_required = decision == "CHANGES_REQUIRED"
+
+        return SimpleNamespace(
+            decision=decision,
+            summary=f"Review result: {decision}",
+            findings=(
+                ["Implementation requires changes."]
+                if changes_required else []
+            ),
+            required_changes=(
+                ["Apply the requested changes."]
+                if changes_required else []
+            ),
+        )
+
+    def review_plan(self, requirements, plan):
+        self.plan_calls += 1
+
+        decision = self.plan_decisions.pop(0)
+        return self._build_result(decision)
+
+    def review_code(
+        self,
+        requirements,
+        approved_plan,
+        implementation_summary,
+        test_results,
+        diff,
+    ):
+        self.code_calls += 1
+
+        decision = self.code_decisions.pop(0)
+        return self._build_result(decision)
+
+def make_orchestrated_runner(
+    successful_test_execution,
+    plan_decisions=None,
+    code_decisions=None,
+    ):
+    fake_codex = make_successful_codex()
+
+    fake_reviewer = SequencedReviewerClient(
+        plan_decisions=plan_decisions or ["APPROVED"],
+        code_decisions=code_decisions or ["APPROVED"],
+    )
+
+    fake_test_executor = FakeTestExecutor(
+        execution=successful_test_execution,
+    )
+
+    runner = WorkflowRunner(
+        codex_client=fake_codex,
+        reviewer_client=fake_reviewer,
+        test_executor=fake_test_executor,
+        test_command=("python", "-m", "pytest"),
+        git_diff_collector=FakeGitDiffCollector(),
+    )
+
+    return runner, fake_codex, fake_reviewer, fake_test_executor    
+
+def test_run_completes_workflow(
+    state,
+    successful_test_execution,
+):
+    runner, codex, reviewer, executor = make_orchestrated_runner(
+        successful_test_execution,
+    )
+
+    result = runner.run(state)
+
+    assert result is state
+    assert state.status == WorkflowStatus.COMPLETED
+
+    assert codex.implementation_calls == 1
+    assert reviewer.plan_calls == 1
+    assert reviewer.code_calls == 1
+    assert len(executor.calls) == 1
+
+def test_run_repeats_planning_after_changes_required(
+    state,
+    successful_test_execution,
+):
+    runner, codex, reviewer, executor = make_orchestrated_runner(
+        successful_test_execution,
+        plan_decisions=[
+            "CHANGES_REQUIRED",
+            "APPROVED",
+        ],
+    )
+
+    result = runner.run(state)
+
+    assert result.status == WorkflowStatus.COMPLETED
+
+    assert state.plan_revision_count == 1
+    assert reviewer.plan_calls == 2
+
+    assert codex.implementation_calls == 1
+    assert len(executor.calls) == 1
+
+def test_run_repeats_implementation_after_changes_required(
+    state,
+    successful_test_execution,
+):
+    runner, codex, reviewer, executor = make_orchestrated_runner(
+        successful_test_execution,
+        code_decisions=[
+            "CHANGES_REQUIRED",
+            "APPROVED",
+        ],
+    )
+
+    result = runner.run(state)
+
+    assert result.status == WorkflowStatus.COMPLETED
+
+    assert state.code_revision_count == 1
+    assert reviewer.code_calls == 2
+
+    # Initial implementation + one correction.
+    assert codex.implementation_calls == 2
+
+    # Initial test + test after correction.
+    assert len(executor.calls) == 2
+
+def test_run_stops_when_human_review_is_required(
+    state,
+    successful_test_execution,
+):
+    runner, codex, reviewer, executor = make_orchestrated_runner(
+        successful_test_execution,
+        plan_decisions=["HUMAN_DECISION_REQUIRED"],
+    )
+
+    result = runner.run(state)
+
+    assert result.status == WorkflowStatus.HUMAN_REVIEW
+
+    assert reviewer.plan_calls == 1
+    assert codex.implementation_calls == 0
+    assert len(executor.calls) == 0
+
+def test_run_escalates_after_max_plan_revisions(
+    state,
+    successful_test_execution,
+):
+    runner, codex, reviewer, executor = make_orchestrated_runner(
+        successful_test_execution,
+        plan_decisions=[
+            "CHANGES_REQUIRED",
+            "CHANGES_REQUIRED",
+            "CHANGES_REQUIRED",
+            "CHANGES_REQUIRED",
+        ],
+    )
+
+    result = runner.run(state)
+    print(f"\nFinal status: {state.status}")
+    print(f"Failure reason: {state.failure_reason}")
+    print(f"Plan revisions: {state.plan_revision_count}")
+    print(f"Reviewer calls: {reviewer.plan_calls}")
+    print(f"Plan: {state.plan}")
+
+    assert result.status == WorkflowStatus.HUMAN_REVIEW
+
+    assert state.plan_revision_count == 3
+    assert reviewer.plan_calls == 4
+
+    assert codex.implementation_calls == 0
+    assert len(executor.calls) == 0    

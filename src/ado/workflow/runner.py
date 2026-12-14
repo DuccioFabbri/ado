@@ -122,6 +122,74 @@ class WorkflowRunner:
     - Remaining issues or risks.
     """
 
+
+    def _build_correction_prompt(self, state: WorkflowState) -> str:
+        """Build the prompt for correcting an implementation."""
+
+        if not state.plan or not state.plan.strip():
+            raise RuntimeError(
+                "Cannot build correction prompt without an approved plan."
+            )
+
+        if state.review_feedback is None:
+            raise RuntimeError(
+                "Cannot build correction prompt without reviewer feedback."
+            )
+
+        feedback = state.review_feedback
+
+        return f"""
+    You are the software development correction agent.
+
+    Your task is to correct the existing implementation based on
+    the independent review feedback.
+
+    Original requirements:
+    {state.requirements}
+
+    Approved implementation plan:
+    {state.plan}
+
+    Previous implementation report:
+    {state.implementation_summary or "Not available."}
+
+    Previous test results:
+    {state.test_results or "Not available."}
+
+    Reviewer decision:
+    {feedback.decision.value}
+
+    Reviewer summary:
+    {feedback.summary}
+
+    Reviewer findings:
+    {chr(10).join("- " + item for item in feedback.findings)}
+
+    Required changes:
+    {chr(10).join("- " + item for item in feedback.required_changes)}
+
+    Instructions:
+    1. Inspect the current implementation and relevant tests.
+    2. Analyze each reviewer finding and required change.
+    3. Correct the implementation while preserving the approved plan.
+    4. Update or add tests where necessary.
+    5. Do not introduce unrelated features or refactoring.
+    6. Report any deviations from the approved plan.
+    7. Identify unresolved issues or limitations.
+
+    Constraints:
+    - Do not commit changes or modify Git history.
+    - Do not conceal failed tests or implementation problems.
+    - Do not install additional packages unless explicitly required.
+
+    At the end, provide a structured correction report containing:
+    - Files modified.
+    - Summary of corrections.
+    - Tests executed and their results.
+    - Reviewer findings addressed.
+    - Remaining issues or risks.
+    """
+
     def _generate_plan(self, state: WorkflowState) -> str:
         prompt = self._build_planning_prompt(state)
 
@@ -228,10 +296,17 @@ class WorkflowRunner:
         """Execute one planning and review cycle."""
 
         # Start planning.
-        self.workflow_engine.transition(
-            state,
-            WorkflowStatus.PLANNING,
-        )
+        if state.status == WorkflowStatus.INITIALIZED:
+            self.workflow_engine.transition(
+                state,
+                WorkflowStatus.PLANNING,
+            )
+        elif state.status != WorkflowStatus.PLANNING:
+            raise RuntimeError(
+                "Planning can only start from INITIALIZED "
+                f"or PLANNING, got {state.status.value}."
+            )
+
         self._log("planning_started", state)
 
         # Generate the implementation plan.
@@ -368,6 +443,84 @@ class WorkflowRunner:
 
             self._log(
                 "implementation_failed",
+                state,
+                from_status=previous_status.value,
+                error=str(exc),
+            )
+
+            return state
+
+
+    def run_correction(self, state: WorkflowState) -> WorkflowState:
+        """Execute one correction cycle based on reviewer feedback."""
+
+        if state.status != WorkflowStatus.CORRECTING:
+            raise RuntimeError(
+                "Correction can only start from CORRECTING status. "
+                f"Current status: {state.status.value}"
+            )
+
+        if state.review_feedback is None:
+            raise RuntimeError(
+                "Correction cannot start without reviewer feedback."
+            )
+
+        self._log("correction_started", state)
+
+        try:
+            prompt = self._build_correction_prompt(state)
+
+            execution = self.codex_client.run_implementation(
+                workspace=state.workspace,
+                prompt=prompt,
+            )
+
+            if execution.status != "completed":
+                raise RuntimeError(
+                    "Codex correction did not complete successfully. "
+                    f"Status: {execution.status}"
+                )
+
+            if not execution.response or not execution.response.strip():
+                raise RuntimeError(
+                    "Codex correction returned an empty response."
+                )
+
+            state.implementation_summary = execution.response.strip()
+
+            self._log(
+                "correction_completed",
+                state,
+                duration_ms=execution.duration_ms,
+            )
+
+            previous_status = state.status
+
+            self.workflow_engine.transition(
+                state,
+                WorkflowStatus.TESTING,
+            )
+
+            self._log(
+                "workflow_transitioned",
+                state,
+                from_status=previous_status.value,
+                to_status=state.status.value,
+            )
+
+            return state
+
+        except Exception as exc:
+            previous_status = state.status
+
+            self.workflow_engine.transition(
+                state,
+                WorkflowStatus.FAILED,
+                failure_reason=f"Correction failed: {exc}",
+            )
+
+            self._log(
+                "correction_failed",
                 state,
                 from_status=previous_status.value,
                 error=str(exc),
@@ -561,3 +714,79 @@ class WorkflowRunner:
 
         return state
 
+    def run(self, state: WorkflowState) -> WorkflowState:
+        """Execute the workflow until completion or human intervention."""
+
+        self._log("workflow_run_started", state)
+
+        terminal_states = {
+            WorkflowStatus.COMPLETED,
+            WorkflowStatus.REJECTED,
+            WorkflowStatus.FAILED,
+            WorkflowStatus.CANCELLED,
+        }
+
+        while state.status not in terminal_states:
+
+            # Pause execution when human intervention is required.
+            if state.status == WorkflowStatus.HUMAN_REVIEW:
+                self._log("human_review_required", state)
+                return state
+
+            try:
+                if state.status in {
+                    WorkflowStatus.INITIALIZED,
+                    WorkflowStatus.PLANNING,
+                }:
+                    self.run_planning(state)
+
+                elif state.status == WorkflowStatus.IMPLEMENTING:
+                    self.run_implementation(state)
+
+                elif state.status == WorkflowStatus.TESTING:
+                    self.run_testing(state)
+
+                elif state.status == WorkflowStatus.CODE_REVIEW:
+                    self.run_code_review(state)
+
+                elif state.status == WorkflowStatus.CORRECTING:
+                    self.run_correction(state)
+
+                else:
+                    raise RuntimeError(
+                        "Workflow cannot continue from status: "
+                        f"{state.status.value}"
+                    )
+
+                if state.status == WorkflowStatus.HUMAN_REVIEW:
+                    self._log("human_review_required", state)
+                    return state
+
+                if state.status in terminal_states:
+                    break
+
+            except Exception as exc:
+                previous_status = state.status
+
+                self.workflow_engine.transition(
+                    state,
+                    WorkflowStatus.FAILED,
+                    failure_reason=f"Workflow orchestration failed: {exc}",
+                )
+
+                self._log(
+                    "workflow_orchestration_failed",
+                    state,
+                    from_status=previous_status.value,
+                    error=str(exc),
+                )
+
+                return state
+
+        self._log(
+            "workflow_run_finished",
+            state,
+            outcome=state.status.value,
+        )
+
+        return state
