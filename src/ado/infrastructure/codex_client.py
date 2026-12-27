@@ -191,7 +191,7 @@ class CodexClient:
         self,
         workspace: Path,
         prompt: str,
-        timeout_seconds: float = 600,
+        timeout_seconds: float = 1800,
         interrupt_grace_seconds: float = 10,
     ) -> CodexExecution:
         return self._run(
