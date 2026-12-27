@@ -104,11 +104,84 @@ ado check
 
 Non sono ancora disponibili comandi CLI per creare, avviare, monitorare, approvare, riprendere o interrompere workflow.
 
-## Esecuzione programmatica
+## Avviare un workflow
 
-Il workflow viene configurato tramite `WorkflowRunner`, iniettando i client e gli strumenti necessari.
+La CLI attuale (`ado check`) verifica l'ambiente, ma non avvia workflow.
+Per eseguire un workflow è disponibile `scripts/run_workflow.py`, un launcher
+generico che costruisce i componenti esistenti e invoca `WorkflowRunner`.
 
-I dettagli sull'utilizzo e sulle fasi sono descritti in [docs/workflow.md](docs/workflow.md).
+### Prerequisiti
+
+- ADO installato nel proprio ambiente virtuale (`pip install -e ".[dev]"`).
+- File `.env` nella directory principale di ADO, con `OPENAI_API_KEY` e
+  `ADO_REVIEWER_MODEL` configurati.
+- Autenticazione Codex già configurata per l'utente che esegue lo script.
+- Workspace del progetto esistente e accessibile.
+- Un comando di test valido per il progetto.
+
+### Preparare i requisiti
+
+Creare un file Markdown, per esempio `requirements/phase-1.md`, con obiettivi,
+requisiti funzionali e vincoli del lavoro.
+- Workspace inizializzato come repository Git, con almeno un commit.
+
+### Esecuzione da PowerShell
+
+Dalla directory principale del repository ADO:
+
+```powershell
+$project = "D:\Projects\my-project"
+$requirements = "D:\Projects\my-project\requirements\phase-1.md"
+
+python .\scripts\run_workflow.py `
+    --workspace $project `
+    --requirements $requirements `
+    --test-timeout 900 `
+    --test-command .venv\Scripts\python.exe -m pytest
+```
+
+`--test-command` deve essere l'ultimo parametro: tutti gli argomenti successivi
+vengono passati al comando di test. Il comando viene eseguito nella directory
+del workspace, senza usare una shell.
+
+È possibile personalizzare la directory dei log e l'identificativo:
+
+```powershell
+python .\scripts\run_workflow.py `
+    --workspace $project `
+    --requirements $requirements `
+    --log-dir ".\logs\workflows" `
+    --workflow-id "phase-1-20261227" `
+    --test-command .venv\Scripts\python.exe -m pytest
+```
+
+I percorsi relativi di `--workspace` e `--requirements` sono risolti rispetto
+alla directory PowerShell da cui viene lanciato lo script. Il comando di test
+è invece eseguito con la directory di lavoro impostata sul workspace.
+
+### Risultato ed exit code
+
+Lo script stampa identificativo, workspace, comando di test, stato finale,
+eventuale feedback del Reviewer e percorso del log JSONL.
+
+| Exit code | Significato |
+|---:|---|
+| `0` | Workflow `COMPLETED` |
+| `1` | Workflow `FAILED`, `REJECTED` o errore del launcher |
+| `2` | Workflow sospeso in `HUMAN_REVIEW` |
+
+### Note operative
+
+- Ogni esecuzione avvia un nuovo workflow; non riprende workflow precedenti.
+- I log JSONL registrano eventi ma non sono uno State Store ripristinabile.
+- Codex può modificare i file del workspace durante l'implementazione:
+  verificare di aver selezionato il progetto corretto.
+- È consigliabile utilizzare un branch o worktree Git dedicato e controllare
+  le modifiche prima di integrarle.
+- Lo script non crea branch, non esegue commit e non effettua push.
+- `scripts/run_e2e.py` rimane il launcher storico specifico della validazione
+  end-to-end di Bash Trainer.
+
 
 ## Test
 
@@ -121,6 +194,77 @@ Eseguire la suite dalla directory del repository:
 La suite ADO verifica componenti, transizioni e orchestrazione, prevalentemente tramite collaboratori fake. I test non richiedono necessariamente chiamate ai servizi AI reali.
 
 Il risultato di 206 passed e 1 skipped citato nella validazione end-to-end si riferisce invece alla suite del repository Bash Trainer.
+
+## Validazione end-to-end: progetto indipendente
+
+Il 27 dicembre 2026 ADO è stato verificato su un progetto Python
+indipendente da Bash Trainer (`ado-smoke-test`).
+
+L'attività consisteva nell'aggiungere `multiply()` a un modulo
+che implementava già `add()`.
+
+Risultati:
+- Planning e Plan Review: APPROVED.
+- Implementation: completata.
+- TestExecutor: 5 passed.
+- GitDiffCollector: 2 file modificati.
+- Code Review: APPROVED.
+- Workflow: COMPLETED.
+- Exit code: 0.
+
+Il prompt utilizzato è stato conservato nel repository di test
+in `requirements/smoke-test.md`.
+
+Questa validazione conferma il funzionamento integrato del launcher
+generico e dei componenti principali in un workflow completo.
+Non verifica ancora i cicli automatici di correzione o la ripresa
+di workflow interrotti.
+### Configurazione
+
+Il repository di test comprende:
+
+- `calculator.py`: implementazione iniziale di `add()`.
+- `tests/test_calculator.py`: test iniziali.
+- `requirements/smoke-test.md`: requisiti forniti ad ADO.
+- Git inizializzato con un commit iniziale.
+
+Il prompt è stato conservato nel repository destinatario per poter essere riutilizzato come esempio.
+
+### Risultati
+
+| Fase | Risultato |
+|---|---|
+| Planning | Completato |
+| Plan Review | APPROVED |
+| Implementation | Completata |
+| TestExecutor | 5 passed |
+| GitDiffCollector | 2 file modificati |
+| Code Review | APPROVED |
+| Workflow finale | COMPLETED |
+
+**Workflow ID:** `ado-ado-smoke-test-20261227-190455`
+
+**Exit code:** `0`
+
+Il Reviewer ha confermato che la modifica implementava il requisito, preservava il comportamento di `add()` e non introduceva problemi bloccanti.
+
+### Verifica del risultato
+
+Il diff finale comprendeva esclusivamente:
+
+- `calculator.py`: aggiunta di `multiply()`.
+- `tests/test_calculator.py`: tre nuovi test per moltiplicazione di numeri positivi, negativi e per zero.
+
+La suite finale ha riportato `5 passed`.
+
+Dopo la verifica, le modifiche generate da Codex sono state annullate, ripristinando il repository al commit iniziale. Il progetto è conservato come template per successive validazioni.
+
+### Significato della validazione
+
+Questa esecuzione dimostra il funzionamento integrato del launcher generico, Codex SDK, Reviewer, TestExecutor e GitDiffCollector in un workflow completo con approvazione al primo tentativo.
+
+Non verifica ancora i cicli automatici di correzione, la gestione di `HUMAN_REVIEW` o la ripresa di workflow interrotti.
+
 
 ## Limiti conosciuti
 
