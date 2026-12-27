@@ -20,3 +20,8 @@ logs/
 # IDE
 .vscode/
 .idea/
+
+# Python packaging
+*.egg-info/
+build/
+dist/

@@ -1,25 +1,94 @@
 # ADO — Agentic Development Orchestrator
 
-ADO è un'applicazione Python locale che coordina attività di sviluppo
-software tramite Codex SDK e un Reviewer AI indipendente. È un MVP
-sperimentale, orientato al caso d'uso Bash Trainer.
+ADO è un'applicazione Python locale per orchestrare workflow di sviluppo software assistiti da agenti AI.
 
-## Stato e capacità
+Coordina **OpenAI Codex SDK** come agente sviluppatore e un **Reviewer AI indipendente** tramite OpenAI Responses API. L'obiettivo è automatizzare le fasi di pianificazione, implementazione, test e revisione, mantenendo il controllo sul workflow.
 
-ADO dispone di `WorkflowEngine` e `WorkflowRunner` per coordinare
-programmaticamente pianificazione, revisione del piano, implementazione,
-test, revisione del codice ed eventuali correzioni. I componenti
-includono `CodexClient`, `ReviewerClient`, `TestExecutor`,
-`GitDiffCollector` e `SessionLogger`. Il Runner è un'interfaccia Python;
-la CLI attuale non avvia né gestisce workflow.
+ADO nasce come progetto sperimentale, inizialmente sviluppato per supportare il completamento di Bash Trainer.
 
-La validazione end-to-end registrata il 14 dicembre 2026 si è conclusa
-con esiti approvati nelle revisioni e stato finale COMPLETED. L'esecuzione
-ha aggiunto un test al progetto Bash Trainer e la suite del repository
-destinatario ha riportato 206 passed e 1 skipped. I dettagli sono in
-[Validazione end-to-end](docs/e2e-validation.md). Questo risultato
-documenta quella specifica esecuzione: i cicli automatici di correzione
-non sono stati validati in un E2E reale.
+## Stato del progetto
+
+ADO dispone di un motore di workflow deterministico e di un Runner Python che coordinano:
+
+1. Pianificazione del lavoro tramite Codex (read-only).
+2. Revisione del piano da parte del Reviewer.
+3. Implementazione tramite Codex.
+4. Esecuzione dei test.
+5. Raccolta delle modifiche al repository.
+6. Code Review indipendente.
+7. Eventuali cicli di correzione o intervento umano.
+
+I componenti principali sono:
+
+- `WorkflowEngine`: transizioni e regole del workflow.
+- `WorkflowRunner`: coordinamento delle fasi.
+- `CodexClient`: integrazione con Codex SDK.
+- `ReviewerClient`: revisione tramite OpenAI Responses API.
+- `TestExecutor`: esecuzione dei test.
+- `GitDiffCollector`: raccolta delle modifiche.
+- `SessionLogger`: registrazione degli eventi in file JSONL.
+
+Il workflow è utilizzabile programmaticamente tramite Python. **La CLI non espone ancora i comandi per avviare o gestire un workflow.**
+
+### Validazione end-to-end
+
+Una validazione reale è stata completata il 14 dicembre 2026:
+
+- Planning e Plan Review: APPROVED.
+- Implementazione: un test aggiunto al repository Bash Trainer.
+- Test: 206 passed, 1 skipped.
+- Code Review: APPROVED.
+- Stato finale: COMPLETED.
+
+I dettagli sono disponibili in [docs/e2e-validation.md](docs/e2e-validation.md).
+
+Questa validazione documenta una specifica esecuzione. Non dimostra ancora la piena affidabilità dei cicli automatici di correzione o della ripresa dopo interruzioni.
+
+## Requisiti
+
+- Python 3.10 o superiore.
+- Git disponibile nel PATH.
+- Autenticazione Codex configurata.
+- OpenAI API key per il Reviewer.
+
+Lo sviluppo e i test sono stati eseguiti con Python 3.14.
+
+## Installazione
+
+Da PowerShell, nella directory del repository:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+```
+
+## Configurazione
+
+Creare il file `.env` partendo dal template:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Configurare le seguenti variabili:
+
+| Variabile | Descrizione |
+|---|---|
+| `OPENAI_API_KEY` | Chiave API utilizzata dal Reviewer |
+| `ADO_REVIEWER_MODEL` | Identificativo del modello per il Reviewer |
+
+Non versionare né condividere il file `.env`.
+
+### Autenticazione Codex
+
+`CodexClient` utilizza il pacchetto `openai-codex`.
+
+Il SDK riutilizza automaticamente una sessione Codex già autenticata. È possibile configurare l'autenticazione tramite login ChatGPT, device code o API key, secondo le modalità supportate dal SDK.
+
+La configurazione di autenticazione di Codex è distinta dalle variabili `.env` del Reviewer.
+
+Documentazione: [OpenAI Codex Python SDK](https://github.com/openai/codex/tree/main/sdk/python).
 
 ## CLI disponibile
 
@@ -28,38 +97,42 @@ ado --version
 ado check
 ```
 
-`ado --version` mostra la versione; `ado check` mostra le versioni di
-Python e dei pacchetti richiesti. Non esiste ancora un comando CLI per
-creare, avviare, monitorare, approvare, riprendere o interrompere un
-workflow.
+- `ado --version`: visualizza la versione installata.
+- `ado check`: verifica le versioni di Python e dei pacchetti principali.
 
-## Requisiti e installazione
+`ado check` è un controllo dell'ambiente locale: non esegue chiamate API e non verifica le credenziali.
 
-- Python 3.14 o superiore.
-- Git disponibile nel `PATH`.
-- Credenziali e configurazione per le integrazioni reali Codex e
-  Reviewer.
+Non sono ancora disponibili comandi CLI per creare, avviare, monitorare, approvare, riprendere o interrompere workflow.
 
-Da PowerShell, nella directory del repository:
+## Esecuzione programmatica
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
-```
+Il workflow viene configurato tramite `WorkflowRunner`, iniettando i client e gli strumenti necessari.
 
-Configurare `.env` a partire da `.env.example`. Non versionare né
-condividere il file `.env`.
+I dettagli sull'utilizzo e sulle fasi sono descritti in [docs/workflow.md](docs/workflow.md).
 
 ## Test
 
+Eseguire la suite dalla directory del repository:
+
 ```powershell
-pytest
+.\.venv\Scripts\python.exe -m pytest
 ```
 
-La suite del progetto ADO copre componenti e orchestrazione, in larga
-parte con collaboratori fake. Il risultato 206 passed e 1 skipped
-riportato sopra appartiene alla suite del repository Bash Trainer usata
-nella validazione E2E e non è il conteggio dei test ADO.
+La suite ADO verifica componenti, transizioni e orchestrazione, prevalentemente tramite collaboratori fake. I test non richiedono necessariamente chiamate ai servizi AI reali.
+
+Il risultato di 206 passed e 1 skipped citato nella validazione end-to-end si riferisce invece alla suite del repository Bash Trainer.
+
+## Limiti conosciuti
+
+ADO è un MVP locale e sperimentale. In particolare:
+
+- I log JSONL registrano gli eventi ma non costituiscono uno State Store completo.
+- Non è ancora disponibile una ripresa affidabile di workflow interrotti.
+- `HUMAN_REVIEW` non dispone di un'interfaccia completa per riprendere il workflow.
+- I cicli automatici di correzione richiedono ulteriore validazione end-to-end.
+- La CLI non gestisce ancora l'esecuzione dei workflow.
+- Il sandbox `workspace-write` di Codex non deve essere considerato una garanzia assoluta di isolamento del filesystem.
+- L'MVP non è progettato per workflow concorrenti o orchestrazione distribuita.
 
 ## Documentazione
 
